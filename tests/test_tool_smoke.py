@@ -114,6 +114,42 @@ class FakeCalibre(object):
         self.imported = []
         self.meta = {}
         self.set_calls = []
+        self.library = {}
+        self.library_files = {}
+
+    def _matched_ids(self, query):
+        needle = str(query or "").strip().lower()
+        ids = []
+        for book_id, book in self.library.items():
+            hay = ("%s %s" % (book.get("title", ""),
+                              " ".join(book.get("authors") or []))).lower()
+            if needle not in ("", "*") and needle not in hay:
+                continue
+            ids.append(book_id)
+        return sorted(ids)
+
+    def search_ids(self, query):
+        return self._matched_ids(query)
+
+    def search_books(self, query, max_results=20, include_comments=False):
+        results = []
+        for book_id in self._matched_ids(query):
+            book = self.library[book_id]
+            item = dict(book)
+            item["author"] = ", ".join(book.get("authors") or [])
+            item["files"] = [{"format": fmt, "size": 1}
+                             for fmt in book.get("available_formats") or []]
+            item["thumb"] = ""
+            item["img"] = ""
+            results.append(item)
+        return results[:max_results]
+
+    def get_data_as_dict(self, ids):
+        return [dict(self.library[i]) for i in ids if i in self.library]
+
+    def format_abspath(self, book_id, fmt):
+        path = self.library_files.get((book_id, str(fmt).upper()))
+        return path if path and os.path.isfile(path) else None
 
     def import_file(self, user_id, file_path, title, authors, *, delete_after_import=True):
         with open(file_path, "rb") as f:
@@ -189,6 +225,24 @@ class FakeClient(object):
         self.parallel = 0
         self.max_parallel = 0
         self.parallel_lock = threading.Lock()
+        self.upload_calls = []
+        self.upload_error = None
+        self.upload_error_accounts = {}
+        self.upload_payload = {"success": 1}
+        self.box_drafts = []
+        self.box_uploaded = []
+        self.upload_book = {
+            "id": "25189852", "content_type": "book",
+            "title": "Uploaded Book", "author": "Upload Author",
+            "publisher": "", "series": "", "volume": "", "edition": "",
+            "year": "2024", "pages": "", "language": "english",
+            "description": "", "adult": False, "identifier": "",
+            "extension": "epub", "filesize": 123,
+            "filesize_string": "123 B", "filename_orig": "book",
+            "cover": "https://cover.example/draft.jpg",
+            "status": "metadata-fetched", "href": "/book/abc/uploaded.html",
+            "hash": "abc123",
+        }
 
     def origin(self):
         return "https://origin.example"
@@ -264,6 +318,53 @@ class FakeClient(object):
             progress_cb(len(self.written), len(self.written))
         return len(self.written)
 
+    def upload_create(self, origin, filename, data, account=None, timeout=None):
+        key = (account or {}).get("id")
+        self.upload_calls.append(("create", origin, filename, data, key, timeout))
+        if key in self.upload_error_accounts:
+            raise self.upload_error_accounts[key]
+        if self.upload_error is not None:
+            raise self.upload_error
+        return dict(self.upload_book)
+
+    def upload_save(self, origin, temp_id, metadata, account=None, timeout=None):
+        self.upload_calls.append(("save", origin, temp_id, dict(metadata),
+                                  (account or {}).get("id"), timeout))
+        if self.upload_error is not None:
+            raise self.upload_error
+        return dict(self.upload_payload)
+
+    def upload_cover(self, origin, temp_id, filename, data, account=None,
+                     timeout=None):
+        self.upload_calls.append(("cover", origin, temp_id, filename, data,
+                                  (account or {}).get("id"), timeout))
+        if self.upload_error is not None:
+            raise self.upload_error
+        return {"success": 1, "cover": "https://cover.example/custom.jpg"}
+
+    def upload_confirm(self, origin, temp_id, content_type, account=None,
+                       timeout=None):
+        self.upload_calls.append(("confirm", origin, temp_id, content_type,
+                                  (account or {}).get("id"), timeout))
+        if self.upload_error is not None:
+            raise self.upload_error
+        return dict(self.upload_payload)
+
+    def upload_delete(self, origin, temp_id, account=None, timeout=None):
+        self.upload_calls.append(("delete", origin, temp_id,
+                                  (account or {}).get("id"), timeout))
+        if self.upload_error is not None:
+            raise self.upload_error
+        return dict(self.upload_payload)
+
+    def upload_box(self, origin, account=None, timeout=None):
+        self.upload_calls.append(("box", origin, (account or {}).get("id"),
+                                  timeout))
+        if self.upload_error is not None:
+            raise self.upload_error
+        return {"drafts": list(self.box_drafts),
+                "uploaded": list(self.box_uploaded)}
+
 
 class SmokeBase(unittest.TestCase):
     def setUp(self):
@@ -282,6 +383,8 @@ class SmokeBase(unittest.TestCase):
         ZlibraryTool._cancel_events = {}
         ZlibraryTool._job_meta = {}
         ZlibraryTool._search_cache = {}
+        ZlibraryTool._upload_drafts = {}
+        ZlibraryTool._library_search_cache = {}
         ZlibraryTool._client = None
         ZlibraryTool._client_key = None
 
@@ -1151,6 +1254,267 @@ class AccountQuotaTest(unittest.TestCase):
         fresh.update(status=pool.STATUS_UNKNOWN, last_used=0,
                      quota_today=None, quota_limit=None)
         self.assertIs(pool.select_account([used, fresh], now=200.0), fresh)
+
+
+class UploadSmoke(SmokeBase):
+    def make_account(self):
+        return pool.new_account(
+            "A", remix_userid="1001", remix_userkey="key-abcdef")
+
+    def add_library_book(self, book_id=1, title="Lib Book",
+                         authors=("Lib Author",), formats=("EPUB",),
+                         content=b"PK\x03\x04library-book"):
+        stem = title.replace(" ", "_")
+        for index, fmt in enumerate(formats):
+            ext = str(fmt).lower()
+            path = os.path.join(self.base, "%s-%s.%s" % (stem, book_id, ext))
+            body = content if index == 0 else (b"PK\x03\x04" + ext.encode("ascii"))
+            with open(path, "wb") as handle:
+                handle.write(body)
+            self.calibre.library_files[(book_id, str(fmt).upper())] = path
+        self.calibre.library[book_id] = {
+            "id": book_id, "title": title, "authors": list(authors),
+            "available_formats": list(formats),
+            "publisher": "Lib Publisher", "series": "",
+            "isbn": "9780000000001",
+        }
+        return self.calibre.library_files[(book_id, formats[0].upper())]
+
+    def test_upload_search_filters_to_uploadable_books(self):
+        self.add_library_book(1, "三体", formats=("EPUB", "PDF"))
+        self.add_library_book(2, "没有可上传格式", formats=("KEPUB",))
+        data = self.tool.upload_search_sync("三体")
+        self.assertEqual(data["total_items"], 1)
+        self.assertEqual(data["total_pages"], 1)
+        self.assertEqual(data["page"], 1)
+        self.assertEqual(data["page_size"], 20)
+        self.assertEqual(len(data["books"]), 1)
+        book = data["books"][0]
+        self.assertEqual(book["id"], 1)
+        self.assertEqual(book["title"], "三体")
+        self.assertEqual(book["upload_formats"], ["epub", "pdf"])
+        self.assertEqual(book["formats"], ["epub", "pdf"])
+        self.assertEqual(book["publisher"], "Lib Publisher")
+        empty = self.tool.upload_search_sync("不存在")
+        self.assertEqual(empty["books"], [])
+        self.assertEqual(empty["total_items"], 0)
+        self.assertEqual(empty["total_pages"], 0)
+
+    def test_upload_search_paginates_filtered_books(self):
+        for index in range(1, 5):
+            self.add_library_book(index, "Book %d" % index)
+        self.add_library_book(99, "No Format", formats=("KEPUB",))
+        first = self.tool.upload_search_sync("", page=1, limit=3)
+        self.assertEqual(first["total_items"], 4)
+        self.assertEqual(first["total_pages"], 2)
+        self.assertEqual(first["page"], 1)
+        self.assertEqual([b["id"] for b in first["books"]], [1, 2, 3])
+        second = self.tool.upload_search_sync("", page=2, limit=3)
+        self.assertEqual(second["page"], 2)
+        self.assertEqual([b["id"] for b in second["books"]], [4])
+        clamped = self.tool.upload_search_sync("", page=99, limit=3)
+        self.assertEqual(clamped["page"], 2)
+        self.assertEqual([b["id"] for b in clamped["books"]], [4])
+
+    def test_upload_search_wraps_library_error(self):
+        def boom(*args, **kwargs):
+            raise RuntimeError("db down")
+
+        self.calibre.search_ids = boom
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_search_sync("x")
+        self.assertEqual(ctx.exception.code, "upload.search_failed")
+
+    def test_upload_create_creates_opaque_draft(self):
+        account = self.make_account()
+        self.api._config = {"accounts": [account], "guest_enabled": False}
+        path = self.add_library_book(1, "My Book")
+        result = self.tool.upload_create_sync(1, None, account_id=None)
+        self.assertRegex(result["token"], r"^[a-f0-9]{16}$")
+        draft = result["draft"]
+        self.assertEqual(draft["title"], "Uploaded Book")
+        self.assertEqual(draft["status"], "draft")
+        self.assertEqual(draft["token"], result["token"])
+        self.assertEqual(draft["href"], "/book/abc/uploaded.html")
+        self.assertNotIn("temp_id", draft)
+        self.assertNotIn("account_id", draft)
+        self.assertNotIn("25189852", json.dumps(result, ensure_ascii=False))
+        call = self.client.upload_calls[0]
+        self.assertEqual(call[0], "create")
+        self.assertEqual(call[2], os.path.basename(path))
+        self.assertEqual(call[3], b"PK\x03\x04library-book")
+        self.assertEqual(call[4], account["id"])
+        listed = self.tool.upload_list()
+        self.assertEqual(len(listed["drafts"]), 1)
+        self.assertEqual(listed["drafts"][0]["token"], result["token"])
+        self.assertEqual(listed["max_upload_mb"], tool_mod._UPLOAD_MAX_MB)
+
+    def test_upload_create_uses_selected_library_format(self):
+        account = self.make_account()
+        self.api._config = {"accounts": [account], "guest_enabled": False}
+        self.add_library_book(1, "Multi", formats=("EPUB", "PDF"))
+        result = self.tool.upload_create_sync(1, "pdf")
+        self.assertEqual(result["draft"]["title"], "Uploaded Book")
+        call = self.client.upload_calls[0]
+        self.assertTrue(call[2].endswith(".pdf"))
+        self.assertEqual(call[3], b"PK\x03\x04pdf")
+
+    def test_upload_create_validates_library_book_and_account(self):
+        account = self.make_account()
+        self.api._config = {"accounts": [account], "guest_enabled": False}
+        self.add_library_book(1, "My Book")
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_create_sync("abc")
+        self.assertEqual(ctx.exception.code, "params.invalid")
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_create_sync(0)
+        self.assertEqual(ctx.exception.code, "params.invalid")
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_create_sync(999)
+        self.assertEqual(ctx.exception.code, "upload.invalid")
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_create_sync(1, "mobi")
+        self.assertEqual(ctx.exception.code, "upload.invalid")
+        self.add_library_book(2, "No Upload Format", formats=("KEPUB",))
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_create_sync(2)
+        self.assertEqual(ctx.exception.code, "upload.invalid")
+        self.add_library_book(3, "File Missing")
+        os.remove(self.calibre.library_files[(3, "EPUB")])
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_create_sync(3)
+        self.assertEqual(ctx.exception.code, "upload.invalid")
+        self.api._config = {"accounts": [], "guest_enabled": True}
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_create_sync(1)
+        self.assertEqual(ctx.exception.code, "accounts.none")
+        self.api._config = {"accounts": [account], "guest_enabled": False}
+        with mock.patch.object(tool_mod, "_UPLOAD_MAX_MB", 0):
+            with self.assertRaises(zlib_client.ZlibError) as ctx:
+                self.tool.upload_create_sync(1)
+        self.assertEqual(ctx.exception.code, "upload.too_large")
+
+    def test_upload_create_falls_back_to_next_account_on_auth_error(self):
+        first = self.make_account()
+        second = pool.new_account("B", remix_userid="1002",
+                                  remix_userkey="key-2")
+        self.api._config = {"accounts": [first, second], "guest_enabled": False}
+        self.add_library_book(1, "Fallback")
+        self.client.upload_error_accounts[first["id"]] = (
+            zlib_client.ZlibError("upload.auth", "expired"))
+        result = self.tool.upload_create_sync(1)
+        self.assertEqual(result["draft"]["title"], "Uploaded Book")
+        creates = [c for c in self.client.upload_calls if c[0] == "create"]
+        self.assertEqual(len(creates), 2)
+        self.assertEqual(creates[0][4], first["id"])
+        self.assertEqual(creates[1][4], second["id"])
+
+    def test_upload_save_confirm_and_discard_flow(self):
+        account = self.make_account()
+        self.api._config = {"accounts": [account], "guest_enabled": False}
+        self.add_library_book(1, "Flow")
+        created = self.tool.upload_create_sync(1)
+        token = created["token"]
+        saved = self.tool.upload_action({
+            "action": "save", "token": token,
+            "title": "New Title", "author": "New Author",
+            "publisher": "P", "series": "S", "volume": "1", "edition": "2",
+            "year": "2020", "pages": "100", "language": "chinese",
+            "isbn": "9781, 9782", "categories": "Fiction, Sci-Fi",
+            "description": "Desc", "adult": True,
+        })
+        self.assertEqual(saved["draft"]["title"], "New Title")
+        self.assertEqual(saved["draft"]["categories"], ["Fiction", "Sci-Fi"])
+        save_call = [c for c in self.client.upload_calls if c[0] == "save"][0]
+        self.assertEqual(save_call[3]["title"], "New Title")
+        self.assertTrue(save_call[3]["adult"])
+        self.assertEqual(save_call[3]["isbn"], "9781, 9782")
+
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_action({"action": "confirm", "token": token})
+        self.assertEqual(ctx.exception.code, "upload.confirm_required")
+        self.assertFalse([c for c in self.client.upload_calls if c[0] == "confirm"])
+
+        confirmed = self.tool.upload_action({
+            "action": "confirm", "token": token, "confirm": True,
+        })
+        self.assertEqual(confirmed["status"], "submitted")
+        self.assertEqual(confirmed["href"], "/book/abc/uploaded.html")
+        confirm_call = [c for c in self.client.upload_calls if c[0] == "confirm"][0]
+        self.assertEqual(confirm_call[3], "book")
+        self.assertEqual(self.tool.upload_list()["drafts"], [])
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_action({"action": "save", "token": token})
+        self.assertEqual(ctx.exception.code, "upload.not_found")
+
+    def test_upload_discard_deletes_draft_and_rejects_bad_input(self):
+        account = self.make_account()
+        self.api._config = {"accounts": [account], "guest_enabled": False}
+        self.add_library_book(1, "Discard")
+        token = self.tool.upload_create_sync(1)["token"]
+        result = self.tool.upload_action({"action": "discard", "token": token})
+        self.assertTrue(result["discarded"])
+        delete_call = [c for c in self.client.upload_calls if c[0] == "delete"][0]
+        self.assertEqual(delete_call[2], "25189852")
+        self.assertEqual(self.tool.upload_list()["drafts"], [])
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_action({"action": "unknown", "token": token})
+        self.assertEqual(ctx.exception.code, "params.invalid")
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_action({"action": "save", "token": token})
+        self.assertEqual(ctx.exception.code, "upload.not_found")
+
+    def test_upload_box_and_create_honor_selected_account(self):
+        first = self.make_account()
+        second = pool.new_account("B", remix_userid="1002",
+                                  remix_userkey="key-2")
+        self.api._config = {"accounts": [first, second], "guest_enabled": False}
+        self.add_library_book(1, "Pick")
+        self.tool.upload_create_sync(1, None, account_id=second["id"])
+        create_call = [c for c in self.client.upload_calls if c[0] == "create"][0]
+        self.assertEqual(create_call[4], second["id"])
+        self.tool.upload_box_sync(second["id"])
+        box_call = [c for c in self.client.upload_calls if c[0] == "box"][0]
+        self.assertEqual(box_call[2], second["id"])
+
+    def test_upload_box_returns_account_drafts_and_uploaded(self):
+        account = self.make_account()
+        self.api._config = {"accounts": [account], "guest_enabled": False}
+        self.client.box_drafts = [{"id": "42", "title": "Draft",
+                                   "author": "A"}]
+        self.client.box_uploaded = [{
+            "id": "43", "title": "Up", "author": "B",
+            "status": "accepted", "url": "https://origin.example/book/x/y.html",
+        }]
+        result = self.tool.upload_box_sync()
+        self.assertEqual(result["account"]["id"], account["id"])
+        self.assertEqual(result["drafts"][0]["title"], "Draft")
+        self.assertEqual(result["uploaded"][0]["status"], "accepted")
+        call = self.client.upload_calls[0]
+        self.assertEqual(call[0], "box")
+        self.assertEqual(call[2], account["id"])
+        self.api._config = {"accounts": [], "guest_enabled": True}
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_box_sync()
+        self.assertEqual(ctx.exception.code, "accounts.none")
+
+    def test_upload_save_errors_delete_draft(self):
+        account = self.make_account()
+        self.api._config = {"accounts": [account], "guest_enabled": False}
+        self.add_library_book(1, "Errors")
+        token = self.tool.upload_create_sync(1)["token"]
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            self.tool.upload_action({
+                "action": "save", "token": token, "title": "", "author": ""})
+        self.assertEqual(ctx.exception.code, "upload.invalid")
+        # 网络错误原样抛出，草稿保留
+        self.client.upload_error = zlib_client.ZlibError(
+            "upload.rejected", "duplicate sha256")
+        with self.assertRaises(zlib_client.ZlibError):
+            self.tool.upload_action({
+                "action": "save", "token": token,
+                "title": "T", "author": "A"})
+        self.assertEqual(len(self.tool.upload_list()["drafts"]), 1)
 
 
 if __name__ == "__main__":

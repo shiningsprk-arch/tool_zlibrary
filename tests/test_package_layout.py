@@ -22,7 +22,7 @@ INFO_FIELDS = ("tool_id", "name", "description", "revision", "author",
                "publish_date", "repo_url")
 
 API_ROUTE_PATHS = ["accounts", "cancel", "config", "download", "health",
-                   "progress", "search"]
+                   "progress", "search", "upload"]
 HANDLER_METHODS = {
     "ConfigHandler": ("get", "post"),
     "HealthHandler": ("get",),
@@ -31,6 +31,7 @@ HANDLER_METHODS = {
     "DownloadHandler": ("post",),
     "ProgressHandler": ("get",),
     "CancelHandler": ("post",),
+    "UploadHandler": ("get", "post"),
 }
 EXTRA_ERROR_CODES = {"request_failed", "unknown"}
 DYNAMIC_I18N_KEYS = {
@@ -90,7 +91,7 @@ class ManifestTest(unittest.TestCase):
     def test_tool_id_and_versions(self):
         self.assertRegex(self.manifest["tool_id"], TOOL_ID_RE)
         self.assertRegex(self.manifest["revision"], SEMVER_RE)
-        self.assertEqual(self.manifest["revision"], "0.3.1")
+        self.assertEqual(self.manifest["revision"], "0.4.0")
         self.assertRegex(self.manifest["core_api_version"], SEMVER_RE)
 
     def test_repo_url_is_absolute_https(self):
@@ -211,6 +212,36 @@ class PackageLayoutTest(unittest.TestCase):
         self.assertLess(body.index("rsp.err !== 'ok'"),
                         body.index("clearAccountInputs();"))
 
+    def test_download_upload_pages_and_library_selection(self):
+        html = _read(os.path.join(ROOT, "frontend", "index.html"))
+        js = _read(os.path.join(ROOT, "frontend", "app.js"))
+        self.assertIn('id="tab-download"', html)
+        self.assertIn('id="tab-upload"', html)
+        self.assertIn('id="page-download"', html)
+        self.assertIn('id="page-upload"', html)
+        self.assertIn('id="library-q"', html)
+        self.assertIn('id="library-pages"', html)
+        self.assertIn('id="box-list"', html)
+        self.assertIn('data-i18n="boxTitle"', html)
+        self.assertIn('id="upload-account-select"', html)
+        self.assertIn('data-i18n="uploadAccountLabel"', html)
+        self.assertNotIn('id="upload-file"', html)
+        self.assertNotIn('id="upload-limit"', html)
+        self.assertNotIn('type="file"', html)
+        self.assertIn("function switchTab", js)
+        self.assertIn("function fetchLibraryPage", js)
+        self.assertIn("function loadBox", js)
+        self.assertIn("function renderUploadAccountSelector", js)
+        self.assertIn("state.uploadAccountId", js)
+        self.assertIn("typeof bridge.confirm === 'function'", js)
+        self.assertIn("uploadConfirmTitle", js)
+        self.assertNotIn("window.confirm(i18n", js)
+        self.assertNotIn("uploadRightsLabel", js)
+        self.assertNotIn("uploadSubmittedHref", js)
+        self.assertIn("action: 'search'", js)
+        self.assertIn("action: 'create'", js)
+        self.assertIn("action: 'box'", js)
+
     def test_default_account_mode_and_done_link(self):
         html = _read(os.path.join(ROOT, "frontend", "index.html"))
         js = _read(os.path.join(ROOT, "frontend", "app.js"))
@@ -289,6 +320,15 @@ class BackendContractTest(unittest.TestCase):
     def test_routes_are_manifest_driven(self):
         self.assertNotIn("/api/toolbox/zlibrary/", self.tool_src)
         self.assertIn("/api/toolbox/tool/zlibrary", self.tool_src)
+
+    def test_upload_requires_explicit_confirmation(self):
+        segment = ast.get_source_segment(
+            self.tool_src,
+            _method_node(_class_node(self.tree, "ZlibraryTool"), "upload_action")) or ""
+        self.assertIn("upload.confirm_required", segment)
+        self.assertNotIn("upload.rights_required", segment)
+        self.assertIn("upload_confirm", segment)
+        self.assertIn("upload_delete", segment)
 
 
 class I18nTest(unittest.TestCase):

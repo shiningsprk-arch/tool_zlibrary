@@ -31,6 +31,15 @@ from . import credential_store
 from . import zlib_client
 from .zlib_client import ZlibError
 
+
+def _env_int(name, default, low, high):
+    try:
+        value = int(os.environ.get(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(value, high))
+
+
 _WORK_TTL = 24 * 3600
 _SEARCH_TTL = 2 * 3600
 _MAX_SEARCH_CACHE = 600
@@ -40,6 +49,12 @@ _MAX_CONCURRENT_LIMIT = 8
 _MAX_QUEUE = 50
 _JOB_KEEP = 10 * 60
 _MAX_JOB_RECORDS = 80
+_UPLOAD_MAX_MB = _env_int("ZLIBRARY_UPLOAD_MAX_MB", 300, 1, 1024)
+_UPLOAD_TOKEN_TTL = 24 * 3600
+_MAX_UPLOAD_DRAFTS = 50
+_UPLOAD_EXTENSIONS = set(zlib_client.UPLOAD_EXTENSIONS)
+_LIBRARY_SEARCH_TTL = 10 * 60
+_MAX_LIBRARY_CACHE = 20
 _ENTRY_DEFAULT = zlib_client.DEFAULT_ENTRY
 _CONFIG_KEYS = ("entry_url", "dns_mode", "timeout", "max_mb", "tag",
                 "guest_enabled", "rotation", "search_limit", "max_concurrent")
@@ -131,16 +146,20 @@ class ZlibraryTool(BaseTool):
     _client_lock = threading.Lock()
     _search_cache = {}
     _search_lock = threading.Lock()
+    _upload_drafts = {}
+    _upload_lock = threading.RLock()
+    _library_search_cache = {}
+    _library_search_lock = threading.Lock()
 
     @staticmethod
     def info():
         return {
             "tool_id": "zlibrary",
             "name": "Z-Library 入库",
-            "description": "从 zlib.ch 入口搜索 Z-Library 并下载入库，支持号池轮换（自用）",
-            "revision": "0.3.1",
+            "description": "从 zlib.ch 入口搜索 Z-Library 并下载入库，支持号池轮换与书库选书上传（自用）",
+            "revision": "0.4.0",
             "author": "黏菌",
-            "publish_date": "2026-11-25",
+            "publish_date": "2026-12-18",
             "repo_url": "https://github.com/shiningsprk-arch/tool_zlibrary",
         }
 
@@ -180,6 +199,8 @@ class ZlibraryTool(BaseTool):
         config = config or self.load_config()
         data = dict((key, config[key]) for key in _CONFIG_KEYS)
         data["filters"] = _filters_meta()
+        data["upload_max_mb"] = _UPLOAD_MAX_MB
+        data["upload_extensions"] = list(zlib_client.UPLOAD_EXTENSIONS)
         data["accounts"] = [pool.public_account(item) for item in config["accounts"]]
         return data
 
@@ -991,6 +1012,374 @@ class ZlibraryTool(BaseTool):
 
         raise ZlibError("params.invalid", "unknown account action")
 
+    # ------------------------------------------------------------- 上传草稿
+
+    @staticmethod
+    def _public_upload_draft(draft):
+        data = dict(draft.get("meta") or {})
+        data["categories"] = list(data.get("categories") or [])
+        data["token"] = draft.get("token")
+        data["status"] = draft.get("status", "draft")
+        data["created_at"] = draft.get("created_at", 0)
+        return data
+
+    @classmethod
+    def _gc_upload_drafts_locked(cls):
+        now = time.time()
+        expired = [token for token, draft in cls._upload_drafts.items()
+                   if now - float(draft.get("created_at") or 0) > _UPLOAD_TOKEN_TTL]
+        for token in expired:
+            cls._upload_drafts.pop(token, None)
+        if len(cls._upload_drafts) <= _MAX_UPLOAD_DRAFTS:
+            return
+        ordered = sorted(cls._upload_drafts.items(),
+                         key=lambda pair: pair[1].get("created_at", 0))
+        for token, _draft in ordered:
+            if len(cls._upload_drafts) <= _MAX_UPLOAD_DRAFTS:
+                break
+            cls._upload_drafts.pop(token, None)
+
+    def upload_list(self):
+        with self._upload_lock:
+            self._gc_upload_drafts_locked()
+            drafts = [self._public_upload_draft(draft)
+                      for draft in sorted(
+                          self._upload_drafts.values(),
+                          key=lambda item: item.get("created_at", 0))]
+        return {"drafts": drafts, "max_upload_mb": _UPLOAD_MAX_MB,
+                "extensions": list(zlib_client.UPLOAD_EXTENSIONS)}
+
+    def _upload_accounts(self, config, account_id=None):
+        accounts = config.get("accounts") or []
+        if account_id:
+            account = pool.find_account(accounts, account_id)
+            if not account:
+                raise ZlibError("accounts.invalid", "account not found")
+            if not account.get("enabled"):
+                raise ZlibError("accounts.invalid", "account disabled")
+            chosen = [account]
+        else:
+            # 上传不消耗下载额度：额度耗尽的账号仍可用于上传，只把无效账号排后。
+            chosen = sorted(accounts, key=lambda account: (
+                account.get("status") == pool.STATUS_INVALID,
+                float(account.get("last_used") or 0),
+            ))
+        return [account for account in chosen
+                if account.get("enabled")
+                and account.get("remix_userid")
+                and account.get("remix_userkey")]
+
+    @AsyncService.register_function
+    def upload_search_sync(self, q, page=1, limit=20):
+        """搜索 MyBooks 书库里含可上传格式的书籍（按 Calibre 搜索语法，分页）。"""
+        query = str(q or "").strip()
+        page = _bounded_int(page, 1, 100000, 1)
+        limit = _bounded_int(limit, 1, 50, 20)
+        cache_key = query.lower()
+        books = None
+        now = time.time()
+        with self._library_search_lock:
+            item = self._library_search_cache.get(cache_key)
+            if item and item[1] > now:
+                books = item[0]
+        if books is None:
+            try:
+                ids = self.api.calibre.search_ids(query or "*") or []
+                if ids:
+                    raw = self.api.calibre.search_books(
+                        query or "*", max_results=max(len(ids), 1)) or []
+                else:
+                    raw = []
+            except Exception as err:
+                logging.warning("[ZlibraryTool] library search failed: %s", err)
+                raise ZlibError("upload.search_failed",
+                                "书库搜索失败：%s" % err)
+            books = []
+            seen = set()
+            for book in raw:
+                if not isinstance(book, dict):
+                    continue
+                book_id = book.get("id")
+                if book_id is None or book_id in seen:
+                    continue
+                seen.add(book_id)
+                formats = []
+                for item in book.get("files") or []:
+                    fmt = str((item or {}).get("format") or "").lower()
+                    if fmt and fmt not in formats:
+                        formats.append(fmt)
+                uploadable = [fmt for fmt in formats if fmt in _UPLOAD_EXTENSIONS]
+                if not uploadable:
+                    continue
+                books.append({
+                    "id": book_id,
+                    "title": book.get("title") or "",
+                    "author": book.get("author") or "",
+                    "publisher": book.get("publisher") or "",
+                    "series": book.get("series") or "",
+                    "isbn": book.get("isbn") or "",
+                    "formats": formats,
+                    "upload_formats": uploadable,
+                    "cover": book.get("thumb") or book.get("img") or "",
+                })
+            books.sort(key=lambda item: (
+                int(item["id"]) if str(item["id"]).isdigit() else 0,
+                str(item["id"])))
+            with self._library_search_lock:
+                self._library_search_cache[cache_key] = (
+                    books, time.time() + _LIBRARY_SEARCH_TTL)
+                if len(self._library_search_cache) > _MAX_LIBRARY_CACHE:
+                    ordered = sorted(self._library_search_cache.items(),
+                                     key=lambda pair: pair[1][1])
+                    for key, _value in ordered:
+                        if len(self._library_search_cache) <= _MAX_LIBRARY_CACHE:
+                            break
+                        self._library_search_cache.pop(key, None)
+        total = len(books)
+        total_pages = (total + limit - 1) // limit if total else 0
+        if total_pages and page > total_pages:
+            page = total_pages
+        start = (page - 1) * limit
+        return {
+            "books": books[start:start + limit],
+            "page": page,
+            "page_size": limit,
+            "total_items": total,
+            "total_pages": total_pages,
+            "query": query,
+        }
+
+    def _library_upload_file(self, book_id, preferred_format=None):
+        try:
+            book_id = int(book_id)
+        except (TypeError, ValueError):
+            raise ZlibError("params.invalid", "book_id 必须是整数")
+        if book_id <= 0:
+            raise ZlibError("params.invalid", "book_id 必须为正整数")
+        try:
+            rows = self.api.calibre.get_data_as_dict([book_id]) or []
+        except Exception as err:
+            logging.warning("[ZlibraryTool] library lookup failed: %s", err)
+            raise ZlibError("upload.search_failed",
+                            "书库读取失败：%s" % err)
+        book = rows[0] if rows else None
+        if not book:
+            raise ZlibError("upload.invalid", "书库中不存在这本书")
+        formats = []
+        for fmt in book.get("available_formats") or []:
+            name = str(fmt or "").lower()
+            if name and name not in formats:
+                formats.append(name)
+        if preferred_format:
+            chosen = str(preferred_format).strip().lower()
+            if chosen not in formats or chosen not in _UPLOAD_EXTENSIONS:
+                raise ZlibError("upload.invalid", "所选格式不可上传")
+        else:
+            ordered = [fmt for fmt in zlib_client.UPLOAD_EXTENSIONS
+                       if fmt in formats]
+            if not ordered:
+                raise ZlibError("upload.invalid", "这本书没有可上传的格式")
+            chosen = ordered[0]
+        path = self.api.calibre.format_abspath(book_id, chosen.upper())
+        if not path or not os.path.isfile(path):
+            raise ZlibError("upload.invalid", "书籍文件不存在")
+        try:
+            with open(path, "rb") as handle:
+                body = handle.read()
+        except OSError as err:
+            raise ZlibError("upload.invalid", "读取书籍文件失败：%s" % err)
+        return body, os.path.basename(path)
+
+    @AsyncService.register_function
+    def upload_create_sync(self, book_id, preferred_format=None, account_id=None):
+        body, raw_filename = self._library_upload_file(book_id, preferred_format)
+        if not body:
+            raise ZlibError("upload.invalid", "empty file")
+        if len(body) > _UPLOAD_MAX_MB * (1024 ** 2):
+            raise ZlibError("upload.too_large",
+                            "file exceeds %d MB" % _UPLOAD_MAX_MB)
+        base = os.path.basename(str(raw_filename or "").replace("\\", "/")).strip()
+        ext = base.rsplit(".", 1)[-1].lower() if "." in base else ""
+        if ext not in _UPLOAD_EXTENSIONS:
+            raise ZlibError("upload.invalid",
+                            "unsupported extension: %s" % (ext or "?"))
+        stem = base.rsplit(".", 1)[0] if "." in base else base
+        clean_name = "%s.%s" % (
+            zlib_client.sanitize_filename(stem, "book", 160), ext)
+        config = self.load_config()
+        client = self.get_client(config)
+        candidates = self._upload_accounts(config, account_id=account_id)
+        if not candidates:
+            raise ZlibError("accounts.none", "no usable Z-Library account")
+        last_error = None
+        for account in candidates:
+            try:
+                if not self._profile_account(
+                        client, client.origin(), account, config):
+                    with self._account_lock:
+                        self._persist_account_state(account, only_if_newer=True)
+                    last_error = ZlibError(
+                        "accounts.invalid", "账号会话无效，请重新登录或导入 cookie")
+                    continue
+                with self._account_lock:
+                    self._persist_account_state(account, only_if_newer=True)
+                book = client.upload_create(
+                    client.origin(), clean_name, body, account=account,
+                    timeout=max(120, config["timeout"]))
+                now = time.time()
+                token = uuid.uuid4().hex[:16]
+                draft = {
+                    "token": token,
+                    "temp_id": str(book.get("id") or ""),
+                    "account_id": account.get("id"),
+                    "content_type": book.get("content_type") or "book",
+                    "status": "draft",
+                    "created_at": now,
+                    "updated_at": now,
+                    "meta": _upload_meta_from_book(book),
+                }
+                with self._upload_lock:
+                    self._gc_upload_drafts_locked()
+                    self._upload_drafts[token] = draft
+                return {"token": token,
+                        "draft": self._public_upload_draft(draft)}
+            except ZlibError as err:
+                if err.code in ("upload.auth", "accounts.session_expired",
+                                "accounts.login_failed"):
+                    with self._account_lock:
+                        pool.mark_error(account, err.code, err.message)
+                        self._persist_account_state(account, only_if_newer=True)
+                    last_error = err
+                    continue
+                raise
+        raise last_error or ZlibError(
+            "accounts.none", "no usable Z-Library account")
+
+    def _with_upload_account(self, account_id, callback):
+        config = self.load_config()
+        client = self.get_client(config)
+        candidates = self._upload_accounts(config, account_id=account_id)
+        if not candidates:
+            raise ZlibError("accounts.none", "no usable Z-Library account")
+        last_error = None
+        for account in candidates:
+            try:
+                if not self._profile_account(
+                        client, client.origin(), account, config):
+                    with self._account_lock:
+                        self._persist_account_state(account, only_if_newer=True)
+                    last_error = ZlibError(
+                        "accounts.invalid", "账号会话无效，请重新登录或导入 cookie")
+                    continue
+                with self._account_lock:
+                    self._persist_account_state(account, only_if_newer=True)
+                return callback(client, client.origin(), account, config)
+            except ZlibError as err:
+                if err.code in ("upload.auth", "accounts.session_expired",
+                                "accounts.login_failed"):
+                    with self._account_lock:
+                        pool.mark_error(account, err.code, err.message)
+                        self._persist_account_state(account, only_if_newer=True)
+                    last_error = err
+                    continue
+                raise
+        raise last_error or ZlibError(
+            "accounts.none", "no usable Z-Library account")
+
+    def upload_box_sync(self, account_id=None):
+        def callback(client, origin, account, config):
+            data = client.upload_box(
+                origin, account=account, timeout=max(60, config["timeout"]))
+            return {
+                "account": {"id": account.get("id"),
+                            "label": account.get("label") or ""},
+                "drafts": data.get("drafts") or [],
+                "uploaded": data.get("uploaded") or [],
+            }
+        return self._with_upload_account(account_id, callback)
+
+    def _with_upload_draft(self, token, action, callback):
+        with self._upload_lock:
+            self._gc_upload_drafts_locked()
+            if not re.fullmatch(r"[a-f0-9]{16}", token or ""):
+                raise ZlibError("upload.not_found", "upload draft not found")
+            draft = self._upload_drafts.get(token)
+            if not draft or draft.get("status") != "draft":
+                raise ZlibError("upload.not_found", "upload draft not found")
+            config = self.load_config()
+            account = pool.find_account(
+                config["accounts"], draft.get("account_id"))
+            if not account or not account.get("enabled"):
+                raise ZlibError("accounts.invalid",
+                                "upload account is unavailable")
+            client = self.get_client(config)
+
+            def invoke():
+                return callback(client, client.origin(), account, config, draft)
+
+            try:
+                return invoke()
+            except ZlibError as err:
+                if err.code in ("upload.auth", "accounts.session_expired",
+                                "accounts.login_failed"):
+                    try:
+                        renewed = self._renew_account(client, account, config)
+                    except Exception as renew_err:
+                        logging.warning(
+                            "[ZlibraryTool] upload account renew failed: %s",
+                            renew_err)
+                        renewed = False
+                    if renewed:
+                        return invoke()
+                raise
+
+    def upload_action(self, body):
+        body = body if isinstance(body, dict) else {}
+        action = str(body.get("action") or "").strip()
+        token = str(body.get("token") or "")
+
+        if action == "save":
+            def do_save(client, origin, account, config, draft):
+                meta = _upload_meta_from_body(body, draft.get("meta") or {})
+                if not meta.get("title") or not meta.get("author"):
+                    raise ZlibError("upload.invalid",
+                                    "title and author are required")
+                client.upload_save(
+                    origin, draft["temp_id"], meta, account=account,
+                    timeout=max(60, config["timeout"]))
+                draft["meta"] = meta
+                draft["updated_at"] = time.time()
+                return {"token": token,
+                        "draft": self._public_upload_draft(draft)}
+            return self._with_upload_draft(token, action, do_save)
+
+        if action == "confirm":
+            def do_confirm(client, origin, account, config, draft):
+                if not _truthy(body.get("confirm")):
+                    raise ZlibError("upload.confirm_required",
+                                    "confirm=true required")
+                client.upload_confirm(
+                    origin, draft["temp_id"],
+                    draft.get("content_type") or "book",
+                    account=account, timeout=max(60, config["timeout"]))
+                href = str((draft.get("meta") or {}).get("href") or "")
+                with self._upload_lock:
+                    self._upload_drafts.pop(token, None)
+                return {"token": token, "status": "submitted", "href": href}
+            return self._with_upload_draft(token, action, do_confirm)
+
+        if action == "discard":
+            def do_discard(client, origin, account, config, draft):
+                client.upload_delete(
+                    origin, draft["temp_id"], account=account,
+                    timeout=max(60, config["timeout"]))
+                with self._upload_lock:
+                    self._upload_drafts.pop(token, None)
+                return {"token": token, "discarded": True}
+            return self._with_upload_draft(token, action, do_discard)
+
+        raise ZlibError("params.invalid", "unknown upload action")
+
     # ------------------------------------------------------------- 下载任务
 
     def _pick_download(self, client, origin, book, config, account_id=None):
@@ -1290,6 +1679,96 @@ def _bounded_int(value, low, high, default):
     return max(low, min(number, high))
 
 
+def _truthy(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _split_list(value, limit=50):
+    if isinstance(value, (list, tuple)):
+        raw = [str(item) for item in value]
+    else:
+        raw = re.split(r"[,，;；\n]+", str(value or ""))
+    out = []
+    for item in raw:
+        text = item.strip()
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _upload_meta_from_book(book):
+    return {
+        "title": str(book.get("title") or ""),
+        "author": str(book.get("author") or ""),
+        "publisher": str(book.get("publisher") or ""),
+        "series": str(book.get("series") or ""),
+        "volume": str(book.get("volume") or ""),
+        "edition": str(book.get("edition") or ""),
+        "year": str(book.get("year") or ""),
+        "pages": str(book.get("pages") or ""),
+        "language": str(book.get("language") or ""),
+        "description": str(book.get("description") or ""),
+        "adult": bool(book.get("adult")),
+        "isbn": str(book.get("identifier") or book.get("isbn") or ""),
+        "categories": list(book.get("categories") or []),
+        "content_type": str(book.get("content_type") or "book"),
+        "extension": str(book.get("extension") or ""),
+        "filesize": book.get("filesize") or 0,
+        "filesize_string": str(book.get("filesize_string")
+                               or book.get("filesizeString") or ""),
+        "filename_orig": str(book.get("filename_orig") or ""),
+        "cover": str(book.get("cover") or ""),
+        "status": str(book.get("status") or ""),
+        "href": str(book.get("href") or ""),
+    }
+
+
+def _upload_meta_from_body(body, existing):
+    existing = existing if isinstance(existing, dict) else {}
+    body = body if isinstance(body, dict) else {}
+
+    def pick(key):
+        if key in body:
+            value = body.get(key)
+            return "" if value is None else str(value).strip()
+        return str(existing.get(key) or "").strip()
+
+    meta = {}
+    for key in ("title", "author", "publisher", "series", "volume", "edition",
+                "year", "pages", "language"):
+        meta[key] = pick(key)[:500]
+    meta["description"] = pick("description")[:50000]
+    if "adult" in body:
+        meta["adult"] = _truthy(body.get("adult"))
+    else:
+        meta["adult"] = bool(existing.get("adult"))
+    if "categories" in body:
+        meta["categories"] = _split_list(body.get("categories"), 30)
+    else:
+        meta["categories"] = _split_list(existing.get("categories"), 30)
+    if "isbn" in body:
+        value = body.get("isbn")
+        if isinstance(value, (list, tuple)):
+            meta["isbn"] = ", ".join(_split_list(value, 20))
+        else:
+            meta["isbn"] = str(value or "").strip()[:800]
+    elif "isbn[]" in body:
+        meta["isbn"] = ", ".join(_split_list(body.get("isbn[]"), 20))[:800]
+    else:
+        meta["isbn"] = str(existing.get("isbn") or "").strip()[:800]
+    for key in ("content_type", "extension", "filesize", "filesize_string",
+                "filename_orig", "cover", "status", "href"):
+        if key in existing:
+            meta[key] = existing.get(key)
+    return meta
+
+
 # --------------------------------------------------------------------- 路由
 
 def _json_body(handler):
@@ -1480,3 +1959,62 @@ class CancelHandler(BaseHandler):
             tool._notify_user(meta.get("user_id"), "warning", _("下载已取消"))
         tool._dispatch_jobs()
         return {"err": "ok", "msg": _("已请求取消")}
+
+
+class UploadHandler(BaseHandler):
+    """从 MyBooks 书库选书上传到 Z-Library（不接收外部文件）。
+
+    所有请求为 JSON：
+
+    - `{"action": "search", "q": "...", "page": 1, "limit": 20}`：搜索书库可上传的书。
+    - `{"action": "box", "account_id": ...}`：读取账号的 Z-Library 草稿箱与已上传列表。
+    - `{"action": "create", "book_id": 1, "format": "epub",
+      "account_id": ...}`：把书库里的书按所选格式（默认优先 epub）上传为
+      Z-Library 临时书目草稿（尚未发布）。
+    - `{"action": "save", "token": ..., ...meta}`：保存草稿元数据。
+    - `{"action": "confirm", "token": ..., "confirm": true}`：确认提交发布。
+    - `{"action": "discard", "token": ...}`：放弃并删除草稿。
+    - `GET`：列出当前内存中的草稿与上传限制。
+    """
+
+    @js
+    @is_admin
+    def get(self):
+        tool = ZlibraryTool()
+        try:
+            data = tool.upload_list()
+        except ZlibError as err:
+            return {"err": err.code, "msg": err.message}
+        return {"err": "ok", "data": data}
+
+    @js
+    @is_admin
+    async def post(self):
+        body = _json_body(self)
+        action = str(body.get("action") or "").strip()
+        if not action:
+            return {"err": "params.invalid", "msg": _("缺少 action")}
+        tool = ZlibraryTool()
+        loop = tornado.ioloop.IOLoop.current()
+        try:
+            if action == "search":
+                data = await loop.run_in_executor(
+                    None, functools.partial(
+                        tool.upload_search_sync, body.get("q"),
+                        body.get("page", 1), body.get("limit", 20)))
+            elif action == "box":
+                data = await loop.run_in_executor(
+                    None, functools.partial(
+                        tool.upload_box_sync, body.get("account_id")))
+            elif action == "create":
+                data = await loop.run_in_executor(
+                    None, functools.partial(
+                        tool.upload_create_sync, body.get("book_id"),
+                        body.get("format"), body.get("account_id")))
+            else:
+                data = await loop.run_in_executor(
+                    None, functools.partial(tool.upload_action, body))
+        except ZlibError as err:
+            return {"err": err.code, "msg": err.message}
+        msg = _("草稿已创建（尚未发布）") if action == "create" else ""
+        return {"err": "ok", "data": data, "msg": msg}

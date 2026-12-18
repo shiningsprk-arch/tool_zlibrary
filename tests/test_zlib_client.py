@@ -990,5 +990,247 @@ class EapiTest(unittest.TestCase):
         self.assertEqual(zlib_client._eapi_error("weird").code, "eapi.rejected")
 
 
+class UploadClientTest(unittest.TestCase):
+    def make_client(self):
+        return zlib_client.ZlibClient("https://example.test/", "system", 5)
+
+    def test_upload_create_posts_multipart_and_normalizes_book(self):
+        client = self.make_client()
+        captured = {}
+
+        def fake_papi(method, origin, path, **kwargs):
+            captured.update(method=method, origin=origin, path=path, kwargs=kwargs)
+            return {"success": 1, "book": {
+                "id": 25189852, "content_type": "book",
+                "title": "The Time Machine", "author": "H. G. Wells",
+                "year": 2004, "language": "english", "extension": "EPUB",
+                "filesize": 162730, "filesizeString": "159 KB",
+                "cover": "https://cover.example/x.jpg",
+                "href": "/book/x/y.html", "status": "metadata-fetched",
+                "hash": "f3695b",
+            }}
+
+        client._papi_json = fake_papi
+        account = {"remix_userid": "1", "remix_userkey": "k"}
+        book = client.upload_create(
+            "https://origin.test", "time.epub", b"PK", account=account, timeout=120)
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["path"], "/papi/book-temporary/upload")
+        files = captured["kwargs"]["files"]
+        self.assertEqual(files["file"][0], "time.epub")
+        self.assertEqual(files["file"][1], b"PK")
+        self.assertEqual(files["file"][2], "application/epub+zip")
+        self.assertEqual(captured["kwargs"]["account"], account)
+        self.assertEqual(captured["kwargs"]["timeout"], 120)
+        self.assertEqual(book["id"], "25189852")
+        self.assertEqual(book["extension"], "epub")
+        self.assertEqual(book["filesize_string"], "159 KB")
+        self.assertEqual(book["href"], "/book/x/y.html")
+
+    def test_upload_create_rejects_unsupported_extension_and_missing_id(self):
+        client = self.make_client()
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_create("https://origin.test", "x.exe", b"x", account={})
+        self.assertEqual(ctx.exception.code, "upload.invalid")
+
+        client._papi_json = lambda *a, **k: {"success": 1, "book": {}}
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_create("https://origin.test", "x.epub", b"x", account={})
+        self.assertEqual(ctx.exception.code, "upload.rejected")
+
+    def test_upload_save_builds_upload_form(self):
+        client = self.make_client()
+        captured = {}
+
+        def fake_papi(method, origin, path, **kwargs):
+            captured.update(method=method, origin=origin, path=path, kwargs=kwargs)
+            return {"success": 1}
+
+        client._papi_json = fake_papi
+        account = {"remix_userid": "1", "remix_userkey": "k"}
+        client.upload_save("https://origin.test", 25189852, {
+            "title": "T", "author": "A", "publisher": "", "series": "S",
+            "volume": "2", "edition": "", "year": "2004", "pages": "88",
+            "language": "english", "description": "D",
+            "adult": True, "isbn": "9781, 9782",
+            "categories": ["Fiction", "Sci-Fi"],
+        }, account=account)
+        self.assertEqual(captured["path"], "/papi/book-temporary/25189852")
+        form = captured["kwargs"]["data"]
+        self.assertEqual(form["title"], "T")
+        self.assertEqual(form["adult"], "1")
+        self.assertEqual(form["isbn[]"], ["9781", "9782"])
+        self.assertEqual(form["categories[]"], ["Fiction", "Sci-Fi"])
+        self.assertEqual(form["publisher"], "")
+
+    def test_upload_confirm_delete_and_bad_id(self):
+        client = self.make_client()
+        calls = []
+
+        def fake_papi(method, origin, path, **kwargs):
+            calls.append((method, path, kwargs))
+            return {"success": 1}
+
+        client._papi_json = fake_papi
+        account = {"remix_userid": "1", "remix_userkey": "k"}
+        client.upload_confirm(
+            "https://origin.test", "42", "article", account=account)
+        client.upload_delete("https://origin.test", "42", account=account)
+        self.assertEqual(calls[0][0], "POST")
+        self.assertEqual(calls[0][1], "/papi/book-temporary/42/confirm")
+        self.assertEqual(calls[0][2]["data"], {"content_type": "article"})
+        self.assertEqual(calls[1][0], "DELETE")
+        self.assertEqual(calls[1][1], "/papi/book-temporary/42")
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_delete("https://origin.test", "../1", account=account)
+        self.assertEqual(ctx.exception.code, "upload.invalid")
+
+    def test_parse_book_list_handles_dict_and_wrapped_items(self):
+        html = (
+            '<script>window.bookList = {"42": {"id": 42, "title": "Draft", '
+            '"author": "A", "extension": "EPUB", "filesizeString": "1 MB", '
+            '"status": "metadata-fetched", "href": "/book/x/d.html"}, '
+            '"43": {"data": {"title": "Wrapped", "author": "B"}}}</script>')
+        books = zlib_client._parse_book_list(html)
+        self.assertEqual([book["id"] for book in books], ["42", "43"])
+        self.assertEqual(books[0]["title"], "Draft")
+        self.assertEqual(books[0]["extension"], "epub")
+        self.assertEqual(books[0]["filesize"], "1 MB")
+        self.assertEqual(books[1]["title"], "Wrapped")
+        self.assertEqual(books[1]["id"], "43")
+        self.assertEqual(zlib_client._parse_book_list("window.bookList = {}"), [])
+        self.assertEqual(zlib_client._parse_book_list("no book list"), [])
+        self.assertEqual(zlib_client._parse_book_list("window.bookList = {bad"), [])
+
+    def test_parse_uploaded_page_extracts_moderation_and_links(self):
+        html = (
+            '<div class="book-item resItemBoxBooks moderated_accepted">'
+            '<z-bookcard id="129552261" deleted="0" '
+            'href="/book/qPMVx2k4Kr/the-time-machine.html" '
+            'extension="epub" filesize="159 KB">'
+            '<img data-src="https://cover.example/a.jpg" />'
+            '<div slot="title">The Time Machine</div>'
+            '<div slot="author">H. G. Wells</div>'
+            '<div slot="end"><span class="z-book-moderation-status accepted">'
+            '确认</span></div></z-bookcard></div>'
+            '<div class="book-item resItemBoxBooks moderated_not_moderated">'
+            '<z-bookcard id="7" href="/book/x/pending.html" '
+            'extension="pdf" filesize="2 MB">'
+            '<div slot="title">Pending</div><div slot="author">B</div>'
+            '</z-bookcard></div>'
+            '<div class="book-item resItemBoxBooks moderated_declined">'
+            '<z-bookcard id="8" deleted="1" href="/book/x/deleted.html">'
+            '</z-bookcard></div>')
+        items = zlib_client._parse_uploaded_page(html, "https://origin.test")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["status"], "accepted")
+        self.assertEqual(items[0]["title"], "The Time Machine")
+        self.assertEqual(items[0]["author"], "H. G. Wells")
+        self.assertEqual(items[0]["url"],
+                         "https://origin.test/book/qPMVx2k4Kr/the-time-machine.html")
+        self.assertEqual(items[0]["cover"], "https://cover.example/a.jpg")
+        self.assertEqual(items[0]["status_label"], "确认")
+        self.assertEqual(items[1]["status"], "pending")
+        self.assertEqual(items[1]["title"], "Pending")
+
+    def test_upload_box_requests_both_pages_with_account_cookies(self):
+        client = self.make_client()
+        calls = []
+
+        def fake_page(origin, path, account, timeout=None):
+            calls.append((origin, path, account, timeout))
+            if path == "/book-add":
+                return "<script>window.bookList = {}"
+            return (
+                '<div class="book-item resItemBoxBooks moderated_accepted">'
+                '<z-bookcard id="1" href="/book/x/y.html" extension="epub">'
+                '<div slot="title">T</div><div slot="author">A</div>'
+                '</z-bookcard></div>')
+
+        client.upload_page = fake_page
+        account = {"remix_userid": "1", "remix_userkey": "k"}
+        data = client.upload_box("https://origin.test", account, timeout=30)
+        self.assertEqual([call[1] for call in calls],
+                         ["/book-add", "/users/uploads"])
+        self.assertEqual(calls[0][2], account)
+        self.assertEqual(data["drafts"], [])
+        self.assertEqual(data["uploaded"][0]["id"], "1")
+        self.assertEqual(data["uploaded"][0]["title"], "T")
+
+    def test_upload_page_auth_and_http_errors(self):
+        class Resp(object):
+            def __init__(self, status, text=""):
+                self.status_code = status
+                self.text = text
+
+        client = self.make_client()
+        for status in (302, 403, 401):
+            client._request = lambda *a, _s=status, **k: Resp(_s, "")
+            with self.assertRaises(zlib_client.ZlibError) as ctx:
+                client.upload_page("https://origin.test", "/book-add", account={})
+            self.assertEqual(ctx.exception.code, "upload.auth")
+        client._request = lambda *a, **k: Resp(500, "")
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_page("https://origin.test", "/book-add", account={})
+        self.assertEqual(ctx.exception.code, "upload.http")
+        client._request = lambda *a, **k: Resp(200, "<html>ok</html>")
+        self.assertEqual(
+            client.upload_page("https://origin.test", "/book-add", account={}),
+            "<html>ok</html>")
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_page("https://origin.test", "book-add", account={})
+        self.assertEqual(ctx.exception.code, "upload.invalid")
+
+    def test_papi_json_maps_errors_and_sets_headers(self):
+        client = self.make_client()
+        captured = {}
+
+        class Resp(object):
+            def __init__(self, status, payload=None, json_error=False):
+                self.status_code = status
+                self._payload = payload or {}
+                self._json_error = json_error
+
+            def json(self):
+                if self._json_error:
+                    raise ValueError("not json")
+                return self._payload
+
+        def fake_request(method, url, **kwargs):
+            captured.update({"method": method, "url": url, "kwargs": kwargs})
+            return Resp(404, {"success": 0, "error": "Requested page not found"})
+
+        client._request = fake_request
+        account = {"remix_userid": "1", "remix_userkey": "k",
+                   "cookies": {"bsrv": "b"}}
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_delete("https://origin.test", "9", account=account)
+        self.assertEqual(ctx.exception.code, "upload.auth")
+        self.assertEqual(captured["url"],
+                         "https://origin.test/papi/book-temporary/9")
+        headers = captured["kwargs"]["headers"]
+        self.assertEqual(headers["X-Requested-With"], "XMLHttpRequest")
+        self.assertEqual(headers["Referer"], "https://origin.test/book-add")
+        self.assertEqual(captured["kwargs"]["cookies"]["remix_userid"], "1")
+        self.assertNotIn("c_token", captured["kwargs"]["cookies"])
+
+        client._request = lambda *a, **k: Resp(
+            200, {"success": 0, "error": "duplicate sha256"})
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_delete("https://origin.test", "9", account=account)
+        self.assertEqual(ctx.exception.code, "upload.rejected")
+
+        client._request = lambda *a, **k: Resp(200, json_error=True)
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_delete("https://origin.test", "9", account=account)
+        self.assertEqual(ctx.exception.code, "upload.http")
+
+        client._request = lambda *a, **k: Resp(
+            401, {"success": 0, "error": "x"})
+        with self.assertRaises(zlib_client.ZlibError) as ctx:
+            client.upload_delete("https://origin.test", "9", account=account)
+        self.assertEqual(ctx.exception.code, "upload.auth")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -84,6 +84,29 @@
     accountEditSave: el('account-edit-save'),
     accountEditCancel: el('account-edit-cancel'),
     accountEditNotice: el('account-edit-notice'),
+    uploadNotice: el('upload-notice'),
+    uploadError: el('upload-error'),
+    uploadDrafts: el('upload-drafts'),
+    libraryQ: el('library-q'),
+    librarySearchBtn: el('library-search-btn'),
+    libraryResults: el('library-results'),
+    libraryNote: el('library-note'),
+    libraryResultList: el('library-result-list'),
+    libraryPages: el('library-pages'),
+    libraryPrevBtn: el('library-prev-btn'),
+    libraryNextBtn: el('library-next-btn'),
+    libraryPageInfo: el('library-page-info'),
+    tabDownload: el('tab-download'),
+    tabUpload: el('tab-upload'),
+    pageDownload: el('page-download'),
+    pageUpload: el('page-upload'),
+    boxRefreshBtn: el('box-refresh-btn'),
+    boxAccount: el('box-account'),
+    boxTabDrafts: el('box-tab-drafts'),
+    boxTabUploaded: el('box-tab-uploaded'),
+    boxError: el('box-error'),
+    boxList: el('box-list'),
+    uploadAccountSelect: el('upload-account-select'),
   };
 
   var state = {
@@ -107,6 +130,22 @@
     accountsLoaded: false,
     editingAccountId: '',
     savingCredentials: false,
+    uploadDrafts: [],
+    activeTab: 'download',
+    libraryBooks: [],
+    librarySearching: false,
+    libraryLoaded: false,
+    libraryQuery: '',
+    libraryPage: 1,
+    libraryTotalPages: 0,
+    libraryTotalItems: 0,
+    boxLoading: false,
+    boxLoaded: false,
+    boxTab: 'drafts',
+    boxDrafts: [],
+    boxUploaded: [],
+    boxAccount: '',
+    uploadAccountId: '',
   };
 
   function jobIsActive(job) {
@@ -166,6 +205,14 @@
     if (bridge && bridge.notify) {
       bridge.notify(message, kind || 'info');
     }
+  }
+
+  function hostConfirm(options) {
+    var opts = options || {};
+    if (bridge && typeof bridge.confirm === 'function') {
+      return Promise.resolve(bridge.confirm(opts));
+    }
+    return Promise.resolve(window.confirm(opts.message || ''));
   }
 
   // ------------------------------------------------------------------ 设置
@@ -1046,6 +1093,7 @@
     if (state.editingAccountId && !findAccountById(state.editingAccountId)) {
       closeCredentialsEditor();
     }
+    renderUploadAccountSelector();
     dom.accountList.textContent = '';
     if (!state.accounts.length) {
       var empty = document.createElement('p');
@@ -1238,24 +1286,7 @@
     });
   }
 
-  function onAccountAction(action, id) {
-    if (action === 'credentials') {
-      openCredentialsEditor(id);
-      return;
-    }
-    var body = { id: id };
-    if (action === 'test') {
-      body.action = 'test';
-    } else if (action === 'toggle') {
-      var account = state.accounts.filter(function (item) { return item.id === id; })[0];
-      body.action = 'update';
-      body.enabled = !(account && account.enabled);
-    } else if (action === 'delete') {
-      if (!window.confirm(i18n.t('confirmDelete'))) {
-        return;
-      }
-      body.action = 'delete';
-    }
+  function submitAccountAction(body, action) {
     postJson('accounts', body).then(function (rsp) {
       if (!rsp || rsp.err !== 'ok') {
         dom.accountNotice.textContent = errorText(rsp || { err: 'request_failed' });
@@ -1276,6 +1307,707 @@
         err: 'request_failed', msg: String((err && err.message) || err),
       });
     });
+  }
+
+  function onAccountAction(action, id) {
+    if (action === 'credentials') {
+      openCredentialsEditor(id);
+      return;
+    }
+    var body = { id: id };
+    if (action === 'test') {
+      body.action = 'test';
+    } else if (action === 'toggle') {
+      var account = state.accounts.filter(function (item) { return item.id === id; })[0];
+      body.action = 'update';
+      body.enabled = !(account && account.enabled);
+    } else if (action === 'delete') {
+      hostConfirm({ message: i18n.t('confirmDelete') }).then(function (confirmed) {
+        if (!confirmed) {
+          return;
+        }
+        body.action = 'delete';
+        submitAccountAction(body, action);
+      });
+      return;
+    }
+    submitAccountAction(body, action);
+  }
+
+  // ------------------------------------------------------------------ 页面切换
+
+  function switchTab(name) {
+    var tab = name === 'upload' ? 'upload' : 'download';
+    state.activeTab = tab;
+    dom.pageDownload.hidden = tab !== 'download';
+    dom.pageUpload.hidden = tab !== 'upload';
+    dom.tabDownload.className = tab === 'download'
+      ? 'mb-btn page-tab is-active' : 'mb-btn mb-btn--secondary page-tab';
+    dom.tabUpload.className = tab === 'upload'
+      ? 'mb-btn page-tab is-active' : 'mb-btn mb-btn--secondary page-tab';
+    dom.tabDownload.setAttribute('aria-selected', tab === 'download' ? 'true' : 'false');
+    dom.tabUpload.setAttribute('aria-selected', tab === 'upload' ? 'true' : 'false');
+    if (tab === 'upload') {
+      renderUploadAccountSelector();
+      if (!state.boxLoaded && !state.boxLoading) {
+        loadBox();
+      }
+    }
+  }
+
+  function uploadableAccounts() {
+    return (state.accounts || []).filter(function (account) {
+      return account.enabled !== false && account.remix_userid
+        && account.remix_userkey;
+    });
+  }
+
+  function renderUploadAccountSelector() {
+    if (!dom.uploadAccountSelect) {
+      return;
+    }
+    var accounts = uploadableAccounts();
+    var current = state.uploadAccountId;
+    var previous = current;
+    var exists = accounts.some(function (account) {
+      return account.id === current;
+    });
+    if (!exists) {
+      current = accounts.length ? accounts[0].id : '';
+      state.uploadAccountId = current;
+    }
+    if (previous !== state.uploadAccountId && state.activeTab === 'upload'
+        && state.boxLoaded && !state.boxLoading) {
+      loadBox();
+    }
+    dom.uploadAccountSelect.textContent = '';
+    if (!accounts.length) {
+      var none = document.createElement('option');
+      none.value = '';
+      none.textContent = i18n.t('uploadAccountNone');
+      dom.uploadAccountSelect.appendChild(none);
+      dom.uploadAccountSelect.disabled = true;
+      return;
+    }
+    dom.uploadAccountSelect.disabled = false;
+    accounts.forEach(function (account) {
+      var option = document.createElement('option');
+      option.value = account.id;
+      var label = account.label || account.id;
+      if (account.email) {
+        label += ' · ' + account.email;
+      }
+      option.textContent = label;
+      dom.uploadAccountSelect.appendChild(option);
+    });
+    dom.uploadAccountSelect.value = current;
+  }
+
+  // ------------------------------------------------------------------ 上传到 Z-Library
+
+  function showUploadMessage(message, isError) {
+    dom.uploadNotice.hidden = isError || !message;
+    dom.uploadNotice.textContent = isError ? '' : (message || '');
+    dom.uploadError.hidden = !isError || !message;
+    dom.uploadError.textContent = isError ? (message || '') : '';
+  }
+
+  function replaceUploadDraft(draft) {
+    if (!draft) {
+      return;
+    }
+    var found = false;
+    state.uploadDrafts = (state.uploadDrafts || []).map(function (item) {
+      if (item.token === draft.token) {
+        found = true;
+        return draft;
+      }
+      return item;
+    });
+    if (!found) {
+      state.uploadDrafts.push(draft);
+    }
+    renderUploadDrafts();
+  }
+
+  function removeUploadDraft(token) {
+    state.uploadDrafts = (state.uploadDrafts || []).filter(function (item) {
+      return item.token !== token;
+    });
+    renderUploadDrafts();
+  }
+
+  function renderLibrarySearchButton() {
+    if (!dom.librarySearchBtn) {
+      return;
+    }
+    dom.librarySearchBtn.disabled = state.librarySearching;
+    dom.librarySearchBtn.textContent = i18n.t(
+      state.librarySearching ? 'uploadSearching' : 'uploadSearchBtn');
+  }
+
+  function renderLibraryPagination() {
+    if (!dom.libraryPages) {
+      return;
+    }
+    var totalPages = state.libraryTotalPages || 0;
+    if (!state.libraryLoaded || totalPages <= 1) {
+      dom.libraryPages.hidden = true;
+      return;
+    }
+    dom.libraryPages.hidden = false;
+    dom.libraryPageInfo.textContent = i18n.t('uploadPageInfo', {
+      page: state.libraryPage,
+      total: totalPages,
+    });
+    dom.libraryPrevBtn.disabled = state.librarySearching || state.libraryPage <= 1;
+    dom.libraryNextBtn.disabled = state.librarySearching
+      || state.libraryPage >= totalPages;
+  }
+
+  function renderLibraryResults() {
+    if (!dom.libraryResultList) {
+      return;
+    }
+    dom.libraryResultList.textContent = '';
+    var books = state.libraryBooks || [];
+    if (!state.libraryLoaded) {
+      dom.libraryResults.hidden = true;
+      dom.libraryNote.textContent = '';
+      renderLibraryPagination();
+      return;
+    }
+    dom.libraryResults.hidden = false;
+    if (!books.length) {
+      dom.libraryNote.textContent = i18n.t('uploadSearchEmpty');
+      renderLibraryPagination();
+      return;
+    }
+    dom.libraryNote.textContent = i18n.t('uploadSearchNote', {
+      count: state.libraryTotalItems || books.length,
+    });
+    books.forEach(function (book) {
+      var row = document.createElement('div');
+      row.className = 'library-item';
+      row.setAttribute('data-book-id', book.id);
+      var main = document.createElement('div');
+      main.className = 'library-main';
+      if (book.cover) {
+        var img = document.createElement('img');
+        img.className = 'library-cover';
+        img.src = book.cover;
+        img.alt = '';
+        main.appendChild(img);
+      }
+      var text = document.createElement('div');
+      text.className = 'library-text';
+      var title = document.createElement('div');
+      title.className = 'library-title';
+      title.textContent = book.title || i18n.t('untitled');
+      text.appendChild(title);
+      var parts = [];
+      if (book.author) {
+        parts.push(book.author);
+      }
+      if (book.publisher) {
+        parts.push(book.publisher);
+      }
+      if (book.series) {
+        parts.push(book.series);
+      }
+      if (book.isbn) {
+        parts.push('ISBN ' + book.isbn);
+      }
+      if (book.formats && book.formats.length) {
+        parts.push(book.formats.join(' / ').toUpperCase());
+      }
+      var sub = document.createElement('div');
+      sub.className = 'library-sub';
+      sub.textContent = parts.join(' · ');
+      text.appendChild(sub);
+      main.appendChild(text);
+      row.appendChild(main);
+
+      var actions = document.createElement('div');
+      actions.className = 'library-actions';
+      var select = document.createElement('select');
+      select.className = 'mb-input';
+      (book.upload_formats || []).forEach(function (fmt) {
+        var option = document.createElement('option');
+        option.value = fmt;
+        option.textContent = fmt.toUpperCase();
+        select.appendChild(option);
+      });
+      var button = document.createElement('button');
+      button.className = 'mb-btn';
+      button.type = 'button';
+      button.textContent = i18n.t('uploadSelectBtn');
+      button.addEventListener('click', function () {
+        uploadLibraryBook(book, select.value, button);
+      });
+      actions.appendChild(select);
+      actions.appendChild(button);
+      row.appendChild(actions);
+      dom.libraryResultList.appendChild(row);
+    });
+    renderLibraryPagination();
+  }
+
+  function fetchLibraryPage(query, page) {
+    if (state.librarySearching) {
+      return;
+    }
+    var targetPage = Math.max(1, parseInt(page, 10) || 1);
+    state.librarySearching = true;
+    renderLibrarySearchButton();
+    showUploadMessage('', false);
+    postJson('upload', {
+      action: 'search', q: query, page: targetPage, limit: 20,
+    }).then(function (rsp) {
+      state.librarySearching = false;
+      renderLibrarySearchButton();
+      if (!rsp || rsp.err !== 'ok' || !rsp.data) {
+        showUploadMessage(errorText(rsp || { err: 'request_failed' }), true);
+        renderLibraryPagination();
+        return;
+      }
+      state.libraryBooks = rsp.data.books || [];
+      state.libraryLoaded = true;
+      state.libraryPage = rsp.data.page || targetPage;
+      state.libraryTotalPages = rsp.data.total_pages || 0;
+      state.libraryTotalItems = rsp.data.total_items || 0;
+      renderLibraryResults();
+    }).catch(function (err) {
+      state.librarySearching = false;
+      renderLibrarySearchButton();
+      showUploadMessage(errorText({
+        err: 'request_failed', msg: String((err && err.message) || err),
+      }), true);
+      renderLibraryPagination();
+    });
+  }
+
+  function searchLibrary() {
+    if (state.librarySearching) {
+      return;
+    }
+    state.libraryQuery = dom.libraryQ.value.trim();
+    fetchLibraryPage(state.libraryQuery, 1);
+  }
+
+  function uploadLibraryBook(book, format, button) {
+    button.disabled = true;
+    showUploadMessage(i18n.t('uploadCreating'), false);
+    var body = { action: 'create', book_id: book.id, format: format || '' };
+    if (state.uploadAccountId) {
+      body.account_id = state.uploadAccountId;
+    }
+    postJson('upload', body).then(function (rsp) {
+      button.disabled = false;
+      if (!rsp || rsp.err !== 'ok' || !rsp.data) {
+        showUploadMessage(errorText(rsp || { err: 'request_failed' }), true);
+        return;
+      }
+      replaceUploadDraft(rsp.data.draft);
+      showUploadMessage(i18n.t('uploadCreated'), false);
+      notify(i18n.t('uploadCreated'), 'success');
+      reloadBoxIfLoaded();
+    }).catch(function (err) {
+      button.disabled = false;
+      showUploadMessage(errorText({
+        err: 'request_failed', msg: String((err && err.message) || err),
+      }), true);
+    });
+  }
+
+  function uploadDraftSave(card, button) {
+    var body = { action: 'save', token: card.getAttribute('data-upload-token') };
+    Array.prototype.forEach.call(
+      card.querySelectorAll('[data-upload-field]'),
+      function (input) {
+        var name = input.getAttribute('data-upload-field');
+        body[name] = name === 'adult' ? input.checked : input.value;
+      });
+    if (!String(body.title || '').trim() || !String(body.author || '').trim()) {
+      showUploadMessage(i18n.t('uploadNeedTitleAuthor'), true);
+      return;
+    }
+    button.disabled = true;
+    postJson('upload', body).then(function (rsp) {
+      button.disabled = false;
+      if (!rsp || rsp.err !== 'ok' || !rsp.data) {
+        showUploadMessage(errorText(rsp || { err: 'request_failed' }), true);
+        return;
+      }
+      replaceUploadDraft(rsp.data.draft);
+      showUploadMessage(i18n.t('uploadSaved'), false);
+    }).catch(function (err) {
+      button.disabled = false;
+      showUploadMessage(errorText({
+        err: 'request_failed', msg: String((err && err.message) || err),
+      }), true);
+    });
+  }
+
+  function uploadDraftDiscard(card, button) {
+    hostConfirm({ message: i18n.t('uploadDiscardAsk') }).then(function (confirmed) {
+      if (!confirmed) {
+        return;
+      }
+      var token = card.getAttribute('data-upload-token');
+      button.disabled = true;
+      postJson('upload', { action: 'discard', token: token }).then(function (rsp) {
+        button.disabled = false;
+        if (!rsp || rsp.err !== 'ok') {
+          showUploadMessage(errorText(rsp || { err: 'request_failed' }), true);
+          return;
+        }
+        removeUploadDraft(token);
+        showUploadMessage(i18n.t('uploadDiscarded'), false);
+        reloadBoxIfLoaded();
+      }).catch(function (err) {
+        button.disabled = false;
+        showUploadMessage(errorText({
+          err: 'request_failed', msg: String((err && err.message) || err),
+        }), true);
+      });
+    }).catch(function (err) {
+      showUploadMessage(errorText({
+        err: 'request_failed', msg: String((err && err.message) || err),
+      }), true);
+    });
+  }
+
+  function uploadDraftConfirm(card, button) {
+    hostConfirm({
+      title: i18n.t('uploadConfirmTitle'),
+      message: i18n.t('uploadConfirmAsk'),
+      confirmText: i18n.t('uploadConfirmOk'),
+      cancelText: i18n.t('uploadCancelBtn'),
+    }).then(function (confirmed) {
+      if (!confirmed) {
+        return;
+      }
+      var token = card.getAttribute('data-upload-token');
+      button.disabled = true;
+      postJson('upload', {
+        action: 'confirm', token: token, confirm: true,
+      }).then(function (rsp) {
+        button.disabled = false;
+        if (!rsp || rsp.err !== 'ok') {
+          showUploadMessage(errorText(rsp || { err: 'request_failed' }), true);
+          return;
+        }
+        removeUploadDraft(token);
+        showUploadMessage('', false);
+        reloadBoxIfLoaded();
+      }).catch(function (err) {
+        button.disabled = false;
+        showUploadMessage(errorText({
+          err: 'request_failed', msg: String((err && err.message) || err),
+        }), true);
+      });
+    }).catch(function (err) {
+      showUploadMessage(errorText({
+        err: 'request_failed', msg: String((err && err.message) || err),
+      }), true);
+    });
+  }
+
+  function makeUploadField(name, labelKey, type) {
+    var wrap = document.createElement('div');
+    wrap.className = 'mb-col';
+    var label = document.createElement('label');
+    label.className = 'field-label';
+    label.textContent = i18n.t(labelKey);
+    var input = document.createElement('input');
+    input.className = 'mb-input';
+    input.type = type || 'text';
+    input.setAttribute('data-upload-field', name);
+    wrap.appendChild(label);
+    wrap.appendChild(input);
+    return wrap;
+  }
+
+  function renderUploadDrafts() {
+    if (!dom.uploadDrafts) {
+      return;
+    }
+    dom.uploadDrafts.textContent = '';
+    (state.uploadDrafts || []).forEach(function (draft) {
+      var card = document.createElement('div');
+      card.className = 'upload-draft';
+      card.setAttribute('data-upload-token', draft.token);
+      var head = document.createElement('div');
+      head.className = 'title-row';
+      var title = document.createElement('h2');
+      title.style.margin = '0';
+      title.textContent = draft.title || i18n.t('uploadDraftTitle');
+      var badge = document.createElement('span');
+      badge.className = 'status-badge';
+      badge.textContent = i18n.t('uploadDraftBadge');
+      head.appendChild(title);
+      head.appendChild(badge);
+      card.appendChild(head);
+
+      var grid = document.createElement('div');
+      grid.className = 'upload-grid';
+      var defs = [
+        ['title', 'uploadFieldTitle', 'text'],
+        ['author', 'uploadFieldAuthor', 'text'],
+        ['publisher', 'uploadFieldPublisher', 'text'],
+        ['series', 'uploadFieldSeries', 'text'],
+        ['volume', 'uploadFieldVolume', 'text'],
+        ['edition', 'uploadFieldEdition', 'text'],
+        ['year', 'uploadFieldYear', 'number'],
+        ['pages', 'uploadFieldPages', 'number'],
+        ['language', 'uploadFieldLanguage', 'text'],
+        ['isbn', 'uploadFieldIsbn', 'text'],
+        ['categories', 'uploadFieldCategories', 'text'],
+      ];
+      defs.forEach(function (def) {
+        var wrap = makeUploadField(def[0], def[1], def[2]);
+        var input = wrap.querySelector('input');
+        var value = draft[def[0]];
+        if (Array.isArray(value)) {
+          value = value.join(', ');
+        }
+        input.value = value === undefined || value === null ? '' : String(value);
+        grid.appendChild(wrap);
+      });
+      card.appendChild(grid);
+
+      var descWrap = document.createElement('div');
+      descWrap.className = 'upload-desc';
+      var descLabel = document.createElement('label');
+      descLabel.className = 'field-label';
+      descLabel.textContent = i18n.t('uploadFieldDescription');
+      var desc = document.createElement('textarea');
+      desc.className = 'mb-input';
+      desc.rows = 3;
+      desc.setAttribute('data-upload-field', 'description');
+      desc.value = draft.description || '';
+      descWrap.appendChild(descLabel);
+      descWrap.appendChild(desc);
+      card.appendChild(descWrap);
+
+      var adultLabel = document.createElement('label');
+      adultLabel.className = 'mb-field';
+      adultLabel.style.marginTop = '8px';
+      var adult = document.createElement('input');
+      adult.type = 'checkbox';
+      adult.checked = !!draft.adult;
+      adult.setAttribute('data-upload-field', 'adult');
+      adultLabel.appendChild(adult);
+      adultLabel.appendChild(document.createTextNode(' ' + i18n.t('uploadFieldAdult')));
+      card.appendChild(adultLabel);
+
+      var actions = document.createElement('div');
+      actions.className = 'upload-actions';
+      var saveBtn = document.createElement('button');
+      saveBtn.className = 'mb-btn';
+      saveBtn.type = 'button';
+      saveBtn.textContent = i18n.t('uploadSaveBtn');
+      saveBtn.addEventListener('click', function () {
+        uploadDraftSave(card, saveBtn);
+      });
+      var discardBtn = document.createElement('button');
+      discardBtn.className = 'mb-btn mb-btn--secondary';
+      discardBtn.type = 'button';
+      discardBtn.textContent = i18n.t('uploadDiscardBtn');
+      discardBtn.addEventListener('click', function () {
+        uploadDraftDiscard(card, discardBtn);
+      });
+      var confirmBtn = document.createElement('button');
+      confirmBtn.className = 'mb-btn';
+      confirmBtn.type = 'button';
+      confirmBtn.textContent = i18n.t('uploadConfirmBtn');
+      confirmBtn.addEventListener('click', function () {
+        uploadDraftConfirm(card, confirmBtn);
+      });
+      actions.appendChild(saveBtn);
+      actions.appendChild(discardBtn);
+      actions.appendChild(confirmBtn);
+      card.appendChild(actions);
+      dom.uploadDrafts.appendChild(card);
+    });
+  }
+
+  function loadUploads() {
+    return api('upload').then(function (rsp) {
+      if (!rsp || rsp.err !== 'ok' || !rsp.data) {
+        return;
+      }
+      state.uploadDrafts = rsp.data.drafts || [];
+      renderUploadDrafts();
+    }).catch(function () { /* 预览/未登录场景静默 */ });
+  }
+
+  // ------------------------------------------------------------------ 我的草稿箱 / 已上传
+
+  function moderationLabel(item) {
+    if (item.status === 'accepted') {
+      return i18n.t('boxModerationAccepted');
+    }
+    if (item.status === 'declined') {
+      return i18n.t('boxModerationDeclined');
+    }
+    if (item.status === 'pending') {
+      return i18n.t('boxModerationPending');
+    }
+    return item.status_label || i18n.t('boxModerationPending');
+  }
+
+  function moderationClass(status) {
+    if (status === 'accepted') {
+      return 'status-badge status-ok';
+    }
+    if (status === 'declined') {
+      return 'status-badge status-invalid';
+    }
+    if (status === 'pending') {
+      return 'status-badge status-exhausted';
+    }
+    return 'status-badge';
+  }
+
+  function renderBoxTabs() {
+    var draftsCount = (state.boxDrafts || []).length;
+    var uploadedCount = (state.boxUploaded || []).length;
+    dom.boxTabDrafts.textContent = i18n.t('boxDraftsCount', { count: draftsCount });
+    dom.boxTabUploaded.textContent = i18n.t('boxUploadedCount', { count: uploadedCount });
+    var draftsActive = state.boxTab !== 'uploaded';
+    dom.boxTabDrafts.className = draftsActive
+      ? 'mb-btn page-tab is-active' : 'mb-btn mb-btn--secondary page-tab';
+    dom.boxTabUploaded.className = !draftsActive
+      ? 'mb-btn page-tab is-active' : 'mb-btn mb-btn--secondary page-tab';
+    dom.boxTabDrafts.setAttribute('aria-selected', draftsActive ? 'true' : 'false');
+    dom.boxTabUploaded.setAttribute('aria-selected', draftsActive ? 'false' : 'true');
+  }
+
+  function renderBoxList() {
+    dom.boxList.textContent = '';
+    var tab = state.boxTab === 'uploaded' ? 'uploaded' : 'drafts';
+    var items = tab === 'uploaded'
+      ? (state.boxUploaded || []) : (state.boxDrafts || []);
+    if (!items.length) {
+      var empty = document.createElement('p');
+      empty.className = 'hint';
+      empty.textContent = i18n.t(tab === 'uploaded'
+        ? 'boxEmptyUploaded' : 'boxEmptyDrafts');
+      dom.boxList.appendChild(empty);
+      return;
+    }
+    items.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'library-item';
+      row.setAttribute('data-box-id', item.id || '');
+      var main = document.createElement('div');
+      main.className = 'library-main';
+      if (item.cover) {
+        var img = document.createElement('img');
+        img.className = 'library-cover';
+        img.src = item.cover;
+        img.alt = '';
+        main.appendChild(img);
+      }
+      var text = document.createElement('div');
+      text.className = 'library-text';
+      var title = document.createElement('div');
+      title.className = 'library-title';
+      var titleText = item.title || i18n.t('untitled');
+      if (tab === 'uploaded' && item.url) {
+        var link = document.createElement('a');
+        link.href = item.url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = titleText;
+        title.appendChild(link);
+      } else {
+        title.textContent = titleText;
+      }
+      text.appendChild(title);
+      var parts = [];
+      if (item.author) {
+        parts.push(item.author);
+      }
+      if (item.extension) {
+        parts.push(String(item.extension).toUpperCase());
+      }
+      if (item.filesize) {
+        parts.push(String(item.filesize));
+      }
+      var sub = document.createElement('div');
+      sub.className = 'library-sub';
+      sub.textContent = parts.join(' · ');
+      text.appendChild(sub);
+      main.appendChild(text);
+      row.appendChild(main);
+      var badge = document.createElement('span');
+      if (tab === 'uploaded') {
+        badge.className = moderationClass(item.status);
+        badge.textContent = moderationLabel(item);
+      } else {
+        badge.className = 'status-badge';
+        badge.textContent = i18n.t('boxDraftBadge');
+      }
+      row.appendChild(badge);
+      dom.boxList.appendChild(row);
+    });
+  }
+
+  function renderBox() {
+    dom.boxAccount.textContent = state.boxAccount
+      ? i18n.t('boxAccount', { account: state.boxAccount }) : '';
+    renderBoxTabs();
+    renderBoxList();
+  }
+
+  function loadBox() {
+    if (state.boxLoading) {
+      return;
+    }
+    state.boxLoading = true;
+    dom.boxRefreshBtn.disabled = true;
+    dom.boxError.hidden = true;
+    dom.boxError.textContent = '';
+    var reqBody = { action: 'box' };
+    if (state.uploadAccountId) {
+      reqBody.account_id = state.uploadAccountId;
+    }
+    postJson('upload', reqBody).then(function (rsp) {
+      state.boxLoading = false;
+      dom.boxRefreshBtn.disabled = false;
+      if (!rsp || rsp.err !== 'ok' || !rsp.data) {
+        dom.boxError.textContent = errorText(rsp || { err: 'request_failed' });
+        dom.boxError.hidden = false;
+        return;
+      }
+      var data = rsp.data;
+      state.boxDrafts = data.drafts || [];
+      state.boxUploaded = data.uploaded || [];
+      state.boxAccount = (data.account && (data.account.label || data.account.id)) || '';
+      state.boxLoaded = true;
+      renderBox();
+    }).catch(function (err) {
+      state.boxLoading = false;
+      dom.boxRefreshBtn.disabled = false;
+      dom.boxError.textContent = errorText({
+        err: 'request_failed', msg: String((err && err.message) || err),
+      });
+      dom.boxError.hidden = false;
+    });
+  }
+
+  function switchBoxTab(name) {
+    state.boxTab = name === 'uploaded' ? 'uploaded' : 'drafts';
+    renderBox();
+  }
+
+  function reloadBoxIfLoaded() {
+    if (state.boxLoaded) {
+      loadBox();
+    }
   }
 
   function clearAccountInputs() {
@@ -1399,6 +2131,33 @@
   dom.accountMode.addEventListener('change', syncAccountMode);
   syncAccountMode();
   dom.addAccountBtn.addEventListener('click', addAccount);
+  dom.tabDownload.addEventListener('click', function () { switchTab('download'); });
+  dom.tabUpload.addEventListener('click', function () { switchTab('upload'); });
+  dom.boxRefreshBtn.addEventListener('click', loadBox);
+  dom.boxTabDrafts.addEventListener('click', function () { switchBoxTab('drafts'); });
+  dom.boxTabUploaded.addEventListener('click', function () { switchBoxTab('uploaded'); });
+  dom.uploadAccountSelect.addEventListener('change', function () {
+    state.uploadAccountId = dom.uploadAccountSelect.value;
+    if (state.boxLoaded && state.activeTab === 'upload') {
+      loadBox();
+    }
+  });
+  dom.librarySearchBtn.addEventListener('click', searchLibrary);
+  dom.libraryQ.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') {
+      searchLibrary();
+    }
+  });
+  dom.libraryPrevBtn.addEventListener('click', function () {
+    if (!state.librarySearching && state.libraryPage > 1) {
+      fetchLibraryPage(state.libraryQuery, state.libraryPage - 1);
+    }
+  });
+  dom.libraryNextBtn.addEventListener('click', function () {
+    if (!state.librarySearching && state.libraryPage < state.libraryTotalPages) {
+      fetchLibraryPage(state.libraryQuery, state.libraryPage + 1);
+    }
+  });
   dom.accountEditSave.addEventListener('click', saveAccountCredentials);
   dom.accountEditCancel.addEventListener('click', closeCredentialsEditor);
   [dom.accountEditEmail, dom.accountEditPassword]
@@ -1435,6 +2194,12 @@
     renderSearchButton();
     buildFilters(state.meta);
     renderAccounts();
+    renderLibrarySearchButton();
+    renderLibraryResults();
+    renderUploadDrafts();
+    if (state.boxLoaded) {
+      renderBox();
+    }
     updateDoneText();
     if (state.results.length) {
       renderResults({ page: state.page });
@@ -1449,10 +2214,18 @@
 
   i18n.ready.then(function () {
     renderSearchButton();
+    renderLibrarySearchButton();
+    renderLibraryResults();
+    renderUploadDrafts();
+    if (state.boxLoaded) {
+      renderBox();
+    }
     updateDoneText();
   });
+  switchTab('download');
   loadConfig();
   loadAccounts(true);
+  loadUploads();
   api('progress').then(function (rsp) {
     // 只恢复进行中的任务；completed/failed/cancelled 是上一次会话的残留，
     // 重新进入工具时不再回放 doneMsg / 旧错误。

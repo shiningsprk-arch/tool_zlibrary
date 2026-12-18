@@ -63,6 +63,23 @@ _ENTRY_HTTP_RETRY_DELAY = 0.6
 _EAPI_PROBE_TIMEOUT_MAX = 12.0
 _CHUNK_SIZE = 64 * 1024
 _DOWNLOAD_EXTENSIONS = {"epub", "pdf", "mobi", "azw3", "fb2", "djvu", "cbz", "cbr", "txt"}
+# 网页 /book-add 的 Dropzone 允许格式（与站点前端 allowedMimes 一致）。
+UPLOAD_EXTENSIONS = ("pdf", "fb2", "epub", "lit", "mobi", "djvu", "djv",
+                     "txt", "rtf", "azw", "azw3", "cbz")
+_UPLOAD_MIME = {
+    "epub": "application/epub+zip",
+    "pdf": "application/pdf",
+    "mobi": "application/x-mobipocket-ebook",
+    "azw": "application/vnd.amazon.ebook",
+    "azw3": "application/vnd.amazon.ebook",
+    "fb2": "application/x-fictionbook+xml",
+    "djvu": "image/vnd.djvu",
+    "djv": "image/vnd.djvu",
+    "txt": "text/plain",
+    "rtf": "application/rtf",
+    "cbz": "application/x-cbz",
+    "lit": "application/x-ms-reader",
+}
 _EBOOK_TYPES = ("application/epub+zip", "application/pdf", "application/x-mobipocket-ebook",
                 "application/vnd.amazon.ebook", "application/zip",
                 "application/octet-stream", "application/x-rar-compressed")
@@ -799,15 +816,16 @@ class ZlibClient(object):
     # ---------------------------------------------------------------- 请求
 
     def _request(self, method, url, *, data=None, headers=None, cookies=None,
-                 timeout=None, allow_redirects=True):
+                 timeout=None, allow_redirects=True, files=None):
         merged = {"Accept": "application/json, text/plain, */*"}
         if headers:
             merged.update(headers)
         try:
             with self._request_lock:
                 return self.doorway.session.request(
-                    method, url, data=data, headers=merged, cookies=cookies,
-                    timeout=timeout or self.timeout, allow_redirects=allow_redirects)
+                    method, url, data=data, files=files, headers=merged,
+                    cookies=cookies, timeout=timeout or self.timeout,
+                    allow_redirects=allow_redirects)
         except ZlibError:
             raise
         except requests.RequestException as err:
@@ -1232,6 +1250,122 @@ class ZlibClient(object):
             if session is not None:
                 session.close()
 
+    # ---------------------------------------------------------------- 上传
+
+    def _papi_headers(self, origin):
+        return {
+            "Accept": "application/json, text/html, */*",
+            "Referer": origin + "/book-add",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+
+    def _papi_json(self, method, origin, path, *, account, data=None,
+                   files=None, timeout=None):
+        """网页登录态接口（/papi/）：以账号会话 cookie 访问，只返回 JSON。
+
+        未登录/会话过期时站点常返回 404 {"error":"Requested page not found"}
+        或 302 到 /login，统一映射为 upload.auth，由调用方决定续期或换号。
+        """
+        if not path.startswith("/papi/"):
+            raise ZlibError("upload.invalid", "bad upload path")
+        response = self._request(
+            method, origin + path, data=data, files=files,
+            headers=self._papi_headers(origin),
+            cookies=self._account_cookies(account), timeout=timeout,
+            allow_redirects=False)
+        status = response.status_code
+        if status in (301, 302, 303, 307, 308):
+            raise ZlibError("upload.auth", "redirected (login required)")
+        payload = _json_payload(response)
+        if status in (401, 403):
+            raise ZlibError("upload.auth", "HTTP %d" % status)
+        if status == 204 and not payload:
+            return {"success": 1}
+        if not payload:
+            raise ZlibError("upload.http", "invalid JSON (HTTP %d)" % status)
+        if payload.get("success") != 1:
+            error = _text(payload.get("error") or payload.get("message")
+                          or "upload rejected")
+            low = error.lower()
+            if ("login" in low or "authoriz" in low or "session" in low
+                    or (status == 404 and "not found" in low)):
+                raise ZlibError("upload.auth", error)
+            raise ZlibError("upload.rejected", error)
+        return payload
+
+    def upload_create(self, origin, filename, data, account, timeout=None):
+        """把本地文件上传为“临时书目”（草稿，尚未发布）。"""
+        mime, ext = _upload_mime(filename)
+        if not ext or ext not in UPLOAD_EXTENSIONS:
+            raise ZlibError("upload.invalid", "unsupported upload extension")
+        payload = self._papi_json(
+            "POST", origin, "/papi/book-temporary/upload", account=account,
+            files={"file": (filename, data, mime)}, timeout=timeout)
+        book = payload.get("book") or {}
+        if not isinstance(book, dict) or not book.get("id"):
+            raise ZlibError("upload.rejected", "upload returned no book")
+        return _normalize_temporary_book(book)
+
+    def upload_save(self, origin, temp_id, metadata, account, timeout=None):
+        """保存临时书目的元数据（不含发布）。"""
+        temp_id = _temp_id(temp_id)
+        return self._papi_json(
+            "POST", origin, "/papi/book-temporary/%s" % temp_id,
+            account=account, data=_upload_form(metadata), timeout=timeout)
+
+    def upload_confirm(self, origin, temp_id, content_type, account,
+                       timeout=None):
+        """确认提交发布；站点异步审核/发布，confirm 成功仅表示受理。"""
+        temp_id = _temp_id(temp_id)
+        content_type = _text(content_type).strip() or "book"
+        return self._papi_json(
+            "POST", origin, "/papi/book-temporary/%s/confirm" % temp_id,
+            account=account, data={"content_type": content_type},
+            timeout=timeout)
+
+    def upload_delete(self, origin, temp_id, account, timeout=None):
+        """放弃临时书目（删除草稿，不发布）。"""
+        temp_id = _temp_id(temp_id)
+        return self._papi_json(
+            "DELETE", origin, "/papi/book-temporary/%s" % temp_id,
+            account=account, timeout=timeout)
+
+    def upload_page(self, origin, path, account, timeout=None):
+        """用账号网页登录态抓取上传相关 HTML 页面（/book-add、/users/uploads）。"""
+        if not path.startswith("/"):
+            raise ZlibError("upload.invalid", "bad page path")
+        headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": origin + "/book-add",
+        }
+        response = self._request(
+            "GET", origin + path, headers=headers,
+            cookies=self._account_cookies(account), timeout=timeout,
+            allow_redirects=False)
+        if _is_challenge(response):
+            _solve_challenge(self.doorway.session, response)
+            response = self._request(
+                "GET", origin + path, headers=headers,
+                cookies=self._account_cookies(account), timeout=timeout,
+                allow_redirects=False)
+        status = response.status_code
+        if status in (301, 302, 303, 307, 308):
+            raise ZlibError("upload.auth", "redirected (login required)")
+        if status in (401, 403):
+            raise ZlibError("upload.auth", "HTTP %d" % status)
+        if status >= 400:
+            raise ZlibError("upload.http", "HTTP %d" % status)
+        return response.text or ""
+
+    def upload_box(self, origin, account, timeout=None):
+        """读取当前账号的草稿箱（/book-add）与已上传记录（/users/uploads）。"""
+        drafts_html = self.upload_page(origin, "/book-add", account, timeout)
+        uploads_html = self.upload_page(origin, "/users/uploads", account, timeout)
+        return {
+            "drafts": _parse_book_list(drafts_html),
+            "uploaded": _parse_uploaded_page(uploads_html, origin),
+        }
+
     def health(self):
         started = time.time()
         origin = self.origin(force=True)
@@ -1262,6 +1396,215 @@ class ZlibClient(object):
             "fallback_hops": fallback_hops,
             "latency": round(time.time() - started, 2),
         }
+
+
+def _upload_mime(filename):
+    """返回 (mime, 小写扩展名)；未知扩展名返回 application/octet-stream。"""
+    name = _text(filename).replace("\\", "/").rsplit("/", 1)[-1]
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    return _UPLOAD_MIME.get(ext, "application/octet-stream"), ext
+
+
+def _temp_id(value):
+    text = _text(value).strip()
+    if not re.fullmatch(r"[0-9]{1,20}", text):
+        raise ZlibError("upload.invalid", "bad temporary book id")
+    return text
+
+
+def _split_values(value):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        text = _text(value)
+        items = re.split(r"[,，;；\n]+", text)
+    result = []
+    for item in items:
+        text = _text(item).strip()
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def _upload_form(metadata):
+    """把元数据映射为网页编辑表单的 POST 字段（含 categories[]/isbn[]）。"""
+    metadata = metadata if isinstance(metadata, dict) else {}
+    form = {}
+    for key in ("title", "author", "publisher", "series", "volume", "edition",
+                "year", "pages", "language", "description"):
+        form[key] = _text(metadata.get(key))
+    form["adult"] = "1" if metadata.get("adult") else "0"
+    categories = _split_values(metadata.get("categories"))
+    if categories:
+        form["categories[]"] = categories
+    isbn = _split_values(metadata.get("isbn"))
+    if isbn:
+        form["isbn[]"] = isbn
+    return form
+
+
+def _normalize_temporary_book(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        "id": _text(raw.get("id")),
+        "content_type": _text(raw.get("content_type") or "book"),
+        "title": _text(raw.get("title")),
+        "author": _text(raw.get("author")),
+        "volume": _text(raw.get("volume")),
+        "year": _text(raw.get("year")),
+        "edition": _text(raw.get("edition")),
+        "publisher": _text(raw.get("publisher")),
+        "identifier": _text(raw.get("identifier")),
+        "language": _text(raw.get("language")),
+        "extension": _text(raw.get("extension")).lower(),
+        "pages": _text(raw.get("pages")),
+        "filesize": raw.get("filesize") if raw.get("filesize") is not None else 0,
+        "filesize_string": _text(raw.get("filesizeString")),
+        "filename_orig": _text(raw.get("filename_orig")),
+        "series": _text(raw.get("series")),
+        "adult": bool(raw.get("adult")),
+        "description": _text(raw.get("description")),
+        "cover": _text(raw.get("cover")),
+        "status": _text(raw.get("status")),
+        "href": _text(raw.get("href")),
+        "hash": _text(raw.get("hash")),
+    }
+
+
+def _extract_balanced(text, start):
+    depth = 0
+    in_string = None
+    escaped = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_string:
+                in_string = None
+            continue
+        if ch in "\"'":
+            in_string = ch
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth <= 0:
+                return text[start:index + 1]
+    return ""
+
+
+def _parse_book_list(html):
+    """解析 /book-add 页面内联的 window.bookList（服务器草稿箱数据）。"""
+    match = re.search(r"window\.bookList\s*=\s*", html or "")
+    if not match:
+        return []
+    start = match.end()
+    while start < len(html) and html[start].isspace():
+        start += 1
+    if start >= len(html) or html[start] not in "{[":
+        return []
+    raw = _extract_balanced(html, start)
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        logging.warning("[zlib_client] bookList JSON parse failed")
+        return []
+    items = []
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if isinstance(value, dict):
+                item = value.get("data") if isinstance(value.get("data"), dict) else value
+                if not item.get("id"):
+                    item = dict(item, id=key)
+                items.append(item)
+    elif isinstance(data, list):
+        for value in data:
+            if isinstance(value, dict):
+                item = value.get("data") if isinstance(value.get("data"), dict) else value
+                items.append(item)
+    result = []
+    seen = set()
+    for item in items:
+        book_id = _text(item.get("id")).strip()
+        if not book_id or book_id in seen:
+            continue
+        seen.add(book_id)
+        result.append({
+            "id": book_id,
+            "title": _text(item.get("title")),
+            "author": _text(item.get("author")),
+            "extension": _text(item.get("extension")).lower(),
+            "filesize": _text(item.get("filesizeString")
+                              or item.get("filesize") or ""),
+            "status": _text(item.get("status") or "draft"),
+            "content_type": _text(item.get("content_type") or "book"),
+            "cover": _text(item.get("cover")),
+            "href": _text(item.get("href")),
+        })
+    return result
+
+
+def _parse_uploaded_page(html, origin):
+    """解析 /users/uploads 页面里的 .book-item.resItemBoxBooks 列表。"""
+    soup = BeautifulSoup(html or "", "html.parser")
+    result = []
+    seen = set()
+    for block in soup.find_all("div", class_="resItemBoxBooks"):
+        classes = block.get("class") or []
+        moderation = ""
+        for cls in classes:
+            if cls.startswith("moderated_"):
+                moderation = cls[len("moderated_"):]
+                break
+        if moderation.startswith("not_moderated"):
+            status = "pending"
+        elif moderation.startswith("accepted"):
+            status = "accepted"
+        elif moderation.startswith("declined"):
+            status = "declined"
+        else:
+            status = moderation or "unknown"
+        card = block.find("z-bookcard")
+        if card is None:
+            continue
+        if _text(card.get("deleted")).strip() == "1":
+            continue
+        book_id = _text(card.get("id")).strip()
+        if not book_id or book_id in seen:
+            continue
+        seen.add(book_id)
+        title_node = card.find(attrs={"slot": "title"})
+        author_node = card.find(attrs={"slot": "author"})
+        status_node = block.find(class_=re.compile(r"z-book-moderation-status"))
+        cover_node = block.find("img")
+        cover = ""
+        if cover_node is not None:
+            cover = _text(cover_node.get("data-src") or cover_node.get("src") or "")
+        href = _text(card.get("href")).strip()
+        url = _absolutize(origin, href) if href else ""
+        if url and not url.startswith(("http://", "https://")):
+            url = ""
+        result.append({
+            "id": book_id,
+            "title": title_node.get_text(" ", strip=True) if title_node else "",
+            "author": author_node.get_text(" ", strip=True) if author_node else "",
+            "extension": _text(card.get("extension")).lower(),
+            "filesize": _text(card.get("filesize")),
+            "status": status,
+            "status_label": (status_node.get_text(" ", strip=True)
+                             if status_node else ""),
+            "cover": cover,
+            "href": href,
+            "url": url,
+        })
+    return result
 
 
 def _eapi_error(message):
